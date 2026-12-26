@@ -1,0 +1,119 @@
+name: Sync Latest Android APKs
+
+on:
+  schedule:
+    # Check every 6 hours for newer releases across private Android repos
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+  repository_dispatch:
+    types: [sync-apks]
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout android-releases
+        uses: actions/checkout@v4
+
+      - name: Verify PRIVATE_REPOS_TOKEN secret
+        env:
+          PRIVATE_REPOS_TOKEN: ${{ secrets.PRIVATE_REPOS_TOKEN }}
+        run: |
+          if [ -z "$PRIVATE_REPOS_TOKEN" ]; then
+            echo "::error::PRIVATE_REPOS_TOKEN secret is not set. Add a fine-grained PAT with read-only Contents access to your private Android repos."
+            exit 1
+          fi
+
+      - name: Sync latest APKs from private repos
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPOS_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p apks tmp_dl
+
+          APPS=(
+            "KagazKit|KagazKit|kagazkit.apk"
+            "FeedCut|FeedCut|feedcut.apk"
+            "unexpanse-apk|Unexpanse|unexpanse.apk"
+            "Roll35|Roll35|roll35.apk"
+            "Strip|Strip|strip.apk"
+            "WakeLog|WakeLog|wakelog.apk"
+          )
+
+          updated=0
+          updated_names=()
+          cp versions.json versions.next.json
+
+          for entry in "${APPS[@]}"; do
+            IFS='|' read -r repo label apk_name <<< "$entry"
+            current_tag=$(jq -r --arg r "$repo" '.[$r] // ""' versions.json)
+            latest_tag=$(gh release view -R "dischargedbyai/$repo" --json tagName --jq '.tagName' || true)
+
+            if [ -z "$latest_tag" ]; then
+              echo "Skipping $repo (no release found)"
+              continue
+            fi
+
+            if [ "$latest_tag" = "$current_tag" ] && [ -f "apks/$apk_name" ]; then
+              echo "$repo is up to date ($current_tag)"
+              continue
+            fi
+
+            echo "Updating $repo: ${current_tag:-none} -> $latest_tag"
+            rm -rf "tmp_dl/$repo"
+            mkdir -p "tmp_dl/$repo"
+            gh release download "$latest_tag" -R "dischargedbyai/$repo" \
+              --pattern '*.apk' \
+              --pattern '*.sha256' \
+              --dir "tmp_dl/$repo" \
+              --clobber
+
+            cp "tmp_dl/$repo"/*.apk "apks/$apk_name"
+            if ls "tmp_dl/$repo"/*.sha256 >/dev/null 2>&1; then
+              cp "tmp_dl/$repo"/*.sha256 "apks/${apk_name}.sha256"
+            else
+              (cd apks && sha256sum "$apk_name" > "${apk_name}.sha256")
+            fi
+
+            jq --arg r "$repo" --arg t "$latest_tag" '.[$r] = $t' versions.next.json > versions.tmp.json
+            mv versions.tmp.json versions.next.json
+
+            updated=1
+            updated_names+=("${label} ${latest_tag}")
+          done
+
+          rm -rf tmp_dl
+
+          if [ "$updated" -eq 0 ]; then
+            echo "All APKs are already at their latest release."
+            rm -f versions.next.json
+            exit 0
+          fi
+
+          mv versions.next.json versions.json
+
+          {
+            echo "# Android Releases"
+            echo ""
+            echo "Public APK downloads for my Android applications."
+            echo ""
+            echo "| App | Version | Download |"
+            echo "| --- | --- | --- |"
+            for entry in "${APPS[@]}"; do
+              IFS='|' read -r repo label apk_name <<< "$entry"
+              ver=$(jq -r --arg r "$repo" '.[$r] // "latest"' versions.json)
+              echo "| **${label}** | \`${ver}\` | [${apk_name}](https://github.com/dischargedbyai/android-releases/raw/main/apks/${apk_name}) |"
+            done
+            echo ""
+            echo "SHA-256 checksums for each APK are included alongside the binaries in [\`apks/\`](./apks/)."
+          } > README.md
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add apks README.md versions.json
+          summary=$(IFS=", "; echo "${updated_names[*]}")
+          git commit -m "Sync latest APKs: ${summary}"
+          git push origin main
